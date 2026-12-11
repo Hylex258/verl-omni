@@ -295,6 +295,16 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 "min_global_steps": step,
                 "max_global_steps": step,
             }
+            # Here ``*_global_steps`` in ``extra`` is the rollout server's weight version,
+            # unlike the prompt feed step stored under the same names in the tag above.
+            min_weight_version = extra.get("min_global_steps")
+            max_weight_version = extra.get("max_global_steps")
+            if min_weight_version is None or max_weight_version is None:
+                min_weight_version = max_weight_version = extra.get("global_steps")
+            if max_weight_version is not None:
+                tag["min_weight_version"] = min_weight_version
+                tag["max_weight_version"] = max_weight_version
+
             # Identity of the prompt group for the trainer's v0 prompt-major
             # row reordering: position inside its generation batch plus the
             # per-run generation-batch number. ``index`` alone repeats across

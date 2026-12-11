@@ -292,6 +292,56 @@ async def test_tq_writer_preserves_allowlisted_non_tensor_trajectory_metadata(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_metadata", "expected_versions"),
+    [
+        (
+            {"global_steps": 2, "min_global_steps": 1, "max_global_steps": 2},
+            {"min_weight_version": 1, "max_weight_version": 2},
+        ),
+        ({"global_steps": 0}, {"min_weight_version": 0, "max_weight_version": 0}),
+        ({"min_global_steps": None, "max_global_steps": None}, {}),
+        ({}, {}),
+    ],
+)
+async def test_rollout_weight_versions_survive_postprocess_and_tq_write(
+    monkeypatch, server_metadata, expected_versions
+):
+    worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.rollout_config = SimpleNamespace(prompt_length=2)
+    worker.tokenizer = SimpleNamespace(
+        pad=lambda *args, **kwargs: {
+            "input_ids": torch.tensor([[1, 2]]),
+            "attention_mask": torch.ones(1, 2),
+        },
+    )
+    worker._compute_score = AsyncMock()
+    output = DiffusionAgentLoopOutput(
+        prompt_ids=[1, 2],
+        response_diffusion_output=torch.zeros(3, 2, 2),
+        num_turns=1,
+        metrics=AgentLoopMetrics(),
+        extra_fields=server_metadata,
+    )
+    internal = await worker._agent_loop_postprocess(output, raw_prompt=[])
+    captured = {}
+
+    async def fake_kv_batch_put(*, keys, fields, tags, partition_id):
+        captured.update(tags[0])
+
+    monkeypatch.setattr(diffusion_agent_loop_tq.tq, "async_kv_batch_put", fake_kv_batch_put)
+    await worker._write_trajectories_to_tq([(0, internal)], uid="sample", trajectory={"step": 3}, validate=False)
+
+    assert {key: captured[key] for key in ("global_steps", "min_global_steps", "max_global_steps")} == {
+        "global_steps": 3,
+        "min_global_steps": 3,
+        "max_global_steps": 3,
+    }
+    assert {key: value for key, value in captured.items() if key.endswith("_weight_version")} == expected_versions
+
+
+@pytest.mark.asyncio
 async def test_run_prompt_batches_prompt_group_into_one_put(monkeypatch):
     """All of a prompt's session rows must land in a single batched TQ put."""
     worker_cls = DiffusionAgentLoopWorkerTQ.__ray_metadata__.modified_class

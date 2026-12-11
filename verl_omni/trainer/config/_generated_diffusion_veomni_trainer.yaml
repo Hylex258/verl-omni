@@ -773,6 +773,15 @@ trainer:
       num_warmup_batches: 1
       parameter_sync_step: 4
       sync_compatible: false
+      sync_gate:
+        mode: always
+        fixed_interval: 1
+        max_drift_kl: null
+        max_skip: 3
+        warmup_cycles: 5
+        drift_lag_exponent: 1.0
+        drift_ema_decay: 0.95
+        kl_floor_min_samples: 16
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
         enable_switch: false
@@ -785,6 +794,9 @@ trainer:
     sampler:
       max_off_policy_threshold: 8
       max_off_policy_strategy: drop
+      max_kl_budget: null
+      kl_ema_decay: 0.95
+      initial_kl_per_step: 0.01
       drop_incomplete_groups: false
       max_incomplete_group_refill_rounds: 3
       poll_interval: null

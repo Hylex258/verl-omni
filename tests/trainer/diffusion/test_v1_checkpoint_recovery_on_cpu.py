@@ -28,6 +28,7 @@ from verl.utils import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
 from verl_omni.trainer.diffusion.v1 import trainer_separate_async as separate_async_module
+from verl_omni.trainer.diffusion.v1.kl_budget import DriftModel, KLBudgetEstimator
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 
 _REAL_TQ_SUPPORTS_CHECKPOINT = trainer_base_module._tq_supports_checkpoint
@@ -59,7 +60,8 @@ def test_transfer_queue_checkpoint_guard(monkeypatch):
     assert trainer_base_module._tq_supports_checkpoint() is False
 
 
-def test_async_checkpoint_saves_and_loads_transfer_queue(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("use_kl_budget", [False, True])
+def test_async_checkpoint_saves_and_loads_transfer_queue(monkeypatch, tmp_path, caplog, use_kl_budget):
     trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
     checkpoint_dir = tmp_path / "global_step_4"
     trainer.global_steps = 4
@@ -97,17 +99,60 @@ def test_async_checkpoint_saves_and_loads_transfer_queue(monkeypatch, tmp_path, 
     monkeypatch.setattr(trainer_base_module.tq, "save_checkpoint", save_transfer_queue, raising=False)
     monkeypatch.setattr(trainer_base_module.tq, "load_checkpoint", loaded.append, raising=False)
 
+    if use_kl_budget:
+        trainer._kl_budget = KLBudgetEstimator(max_kl_budget=0.25, ema_decay=0, initial_kl_per_step=0.03125)
+        trainer._kl_budget.update(0.125)
+        trainer.replay_buffer = SimpleNamespace(max_off_policy_threshold=trainer._kl_budget.max_version_span())
+    trainer._drift_model = DriftModel(ema_decay=0.5, lag_exponent=1.0)
+    trainer._drift_model.calibrate_floor([0.125])
+    trainer._drift_model.update([(2, 0.625)])
     trainer._save_checkpoint()
+    kl_budget_path = checkpoint_dir / "kl_budget.pt"
+    sync_gate_path = checkpoint_dir / "sync_gate.pt"
+    assert sync_gate_path.exists()
+    assert kl_budget_path.exists() == use_kl_budget
+    trainer._drift_model = DriftModel(ema_decay=0.5, lag_exponent=1.0)
+    if use_kl_budget:
+        trainer._kl_budget.update(0.03125)
+        trainer.replay_buffer.max_off_policy_threshold = trainer._kl_budget.max_version_span()
     trainer._load_checkpoint()
 
     tq_checkpoint = str(checkpoint_dir / "transfer_queue")
     assert saved == [(tq_checkpoint, {"metadata": {"global_steps": 4}})]
     assert loaded == [tq_checkpoint]
     assert loaded_dataloader_states == [{"cursor": 2}]
+    assert trainer._drift_model.state_dict() == {
+        "kl_floor": 0.125,
+        "drift_coef": 0.25,
+        "update_count": 1,
+        "lag_exponent": 1.0,
+    }
 
+    if use_kl_budget:
+        assert trainer._kl_budget.kl_per_step == pytest.approx(0.125)
+        assert trainer.replay_buffer.max_off_policy_threshold == 3
+        torch.save(0.125, kl_budget_path)
+        trainer._kl_budget.update(0.03125)
+        trainer.replay_buffer.max_off_policy_threshold = trainer._kl_budget.max_version_span()
+        with caplog.at_level(logging.WARNING, logger=trainer_base_module.logger.name):
+            trainer._load_checkpoint()
+        assert "Legacy KL EMA" in caplog.text
+        assert trainer._kl_budget.kl_per_step == pytest.approx(0.03125)
+        assert trainer.replay_buffer.max_off_policy_threshold == 9
+
+    torch.save({"kl_floor": -0.125, "drift_coef": 0.25, "update_count": 1}, sync_gate_path)
+    with pytest.raises(ValueError, match="kl_floor"):
+        trainer._load_checkpoint()
+    torch.save({"kl_floor": 0.125, "drift_coef": 0.25, "update_count": 1, "lag_exponent": 2.0}, sync_gate_path)
+    with pytest.raises(ValueError, match="lag_exponent"):
+        trainer._load_checkpoint()
+    sync_gate_path.unlink()
+    trainer._drift_model = DriftModel(ema_decay=0.5, lag_exponent=1.0)
     Path(tq_checkpoint).rmdir()
     with caplog.at_level(logging.WARNING, logger=trainer_base_module.logger.name):
         trainer._load_checkpoint()
+    assert "No rollout drift state" in caplog.text
+    assert trainer._drift_model.kl_floor is None
     assert "No TransferQueue state at" in caplog.text
 
     caplog.clear()

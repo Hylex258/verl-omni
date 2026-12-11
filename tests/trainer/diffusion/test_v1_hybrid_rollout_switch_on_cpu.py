@@ -29,6 +29,7 @@ from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.utils.config import omega_conf_to_dataclass
 
 import verl_omni.trainer.diffusion.v1.trainer_separate_async as trainer_module
+from verl_omni.trainer.diffusion.v1.sync_gate import SyncGate
 from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     HybridEngineMode,
@@ -125,6 +126,10 @@ def _trainer(
     trainer.sync_compatible = False
     trainer._standalone_paused = False
     trainer.global_steps = global_steps
+    trainer._sync_gate = SyncGate()
+    trainer.rollout_weight_version = global_steps
+    trainer._syncs_total = 0
+    trainer._forced_syncs_total = 0
     trainer.total_training_steps = total_training_steps
     trainer.prev_step_profile = False
     trainer.timing_raw = {}
@@ -359,7 +364,7 @@ def test_disabled_switch_first_step_reclaims_hybrid_without_waiting():
     trainer.on_step_end()
     assert trainer.current_mode == HybridEngineMode.TRAINER
     assert trainer.checkpoint_manager.update_calls == []
-    assert trainer._pending_sync_metrics == {}
+    assert trainer._pending_sync_metrics["separate_async/sync_gate/synced"] == 1
 
     trainer.on_step_begin()
     assert trainer.checkpoint_manager.sleep_calls == 1
