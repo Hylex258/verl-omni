@@ -26,11 +26,14 @@ from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 
 from verl_omni.trainer.diffusion.diffusion_algos import DIFFUSION_ADV_ESTIMATOR_REGISTRY
-from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1
+from verl_omni.trainer.diffusion.v1.kl_budget import DriftModel, KLBudgetEstimator
+from verl_omni.trainer.diffusion.v1.sync_gate import SyncGate
+from verl_omni.trainer.diffusion.v1.trainer_base import PolicyGradientDiffusionTrainerV1, _rollout_drift_observations
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import (
     HybridEngineMode,
     PolicyGradientDiffusionTrainerV1SeparateAsync,
 )
+from verl_omni.utils.config import validate_config
 from verl_omni.workers import detach_actor_worker as detach_actor_worker_module
 from verl_omni.workers.detach_actor_worker import DiffusionDetachActorWorker
 
@@ -461,6 +464,38 @@ def test_sync_compatible_prefetches_all_local_batches_before_training():
     assert metrics["actor/loss/mean"] == pytest.approx(0.5)
 
 
+@pytest.mark.parametrize(
+    ("local_kl", "expected_cycle_kl", "expected_span"),
+    [
+        ((0.03125,), 0.03125, 9),
+        ((0.015625, 0.03125, 0.015625, 0.0625), 0.125, 3),
+    ],
+)
+def test_kl_budget_uses_kl_per_weight_sync_cycle(local_kl, expected_cycle_kl, expected_span):
+    trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
+    trainer.config = OmegaConf.create({"data": {"train_batch_size": len(local_kl)}})
+    trainer.parameter_sync_step = len(local_kl)
+    trainer.sync_compatible = False
+    trainer.prepare_step = lambda: {}
+    trainer._kl_budget = KLBudgetEstimator(max_kl_budget=0.25, ema_decay=0, initial_kl_per_step=0.0625)
+    initial_span = trainer._kl_budget.max_version_span()
+    trainer.replay_buffer = SimpleNamespace(max_off_policy_threshold=initial_span)
+
+    def step_once(metrics, timing_raw, sample_batch_size):
+        assert trainer.replay_buffer.max_off_policy_threshold == initial_span
+        metrics["actor/ppo_kl"] = local_kl[trainer.local_trigger_step]
+        return KVBatchMeta(partition_id="train", keys=[f"sample-{trainer.local_trigger_step}"], tags=[{}])
+
+    trainer._step_once = step_once
+    metrics = {}
+    PolicyGradientDiffusionTrainerV1.step(trainer, metrics, {})
+
+    assert metrics["actor/ppo_kl"] == pytest.approx(0.03125)
+    assert metrics["training/off_policy/kl_per_step_ema"] == pytest.approx(expected_cycle_kl)
+    assert trainer.replay_buffer.max_off_policy_threshold == expected_span
+    assert metrics["training/off_policy/next_max_prompt_age"] == expected_span - 1
+
+
 class _FakeSnapshotWorkerGroup:
     def __init__(self):
         self.current = "W0"
@@ -505,6 +540,10 @@ def test_on_step_end_syncs_every_outer_step():
     trainer.global_steps = 1
     trainer.curr_step_profile = False
     trainer.timing_raw = {}
+    trainer._sync_gate = SyncGate()
+    trainer.rollout_weight_version = 0
+    trainer._syncs_total = 0
+    trainer._forced_syncs_total = 0
     trainer.hybrid_rollout_config = HybridRolloutSwitchConfig(enable_switch=False)
     trainer.standalone_checkpoint_manager = SimpleNamespace(
         update_weights=lambda global_steps: events.append(("sync", global_steps))
@@ -523,6 +562,182 @@ def test_on_step_end_syncs_every_outer_step():
     trainer.on_step_end()
 
     assert events == [("sync", 1), ("resume",), ("sync", 2)]
+
+
+@pytest.mark.parametrize("mode", ["fixed_interval", "kl_gate"])
+@pytest.mark.parametrize(
+    ("strategy", "threshold", "sync_at_step_end"),
+    [("drop", 2, False), ("drop", 1, True), ("wait", 1, False), ("drop", None, False)],
+)
+def test_gated_sync_respects_replay_limit_and_validation(mode, strategy, threshold, sync_at_step_end):
+    trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
+    events = []
+    trainer.global_steps = 8
+    trainer._sync_gate = SyncGate(mode=mode, fixed_interval=3, max_drift_kl=0.25, warmup_cycles=1)
+    trainer._drift_model = DriftModel(ema_decay=0.5, lag_exponent=1)
+    trainer._drift_model.calibrate_floor([0.0])
+    trainer._drift_model.update([(1, 0.0625)])
+    trainer.rollout_weight_version = 7
+    trainer._syncs_total = 1
+    trainer._forced_syncs_total = 0
+    trainer.curr_step_profile = False
+    trainer.timing_raw = {}
+    trainer.current_mode = HybridEngineMode.ROLLOUT
+    trainer.hybrid_rollout_config = HybridRolloutSwitchConfig(enable_switch=False)
+    trainer.sync_compatible = False
+    trainer.replay_buffer = SimpleNamespace(max_off_policy_strategy=strategy, max_off_policy_threshold=threshold)
+    trainer.standalone_checkpoint_manager = SimpleNamespace(
+        update_weights=lambda version: events.append(("sync", version)),
+        wait_for_weight_update=lambda: events.append(("wait",)),
+    )
+
+    trainer.on_step_end()
+
+    if sync_at_step_end:
+        assert events == [("sync", 8)]
+        sync_metrics = trainer._consume_sync_metrics()
+        assert sync_metrics["separate_async/sync_gate/syncs_total"] == 2
+        assert sync_metrics["separate_async/sync_gate/forced_syncs_total"] == 0
+        assert sync_metrics["separate_async/sync_gate/skip_streak"] == 0
+        trainer.on_validate_begin()
+        assert events == [("sync", 8), ("wait",)]
+        return
+
+    assert events == []
+    assert trainer.timing_raw["update_weights"] == 0
+    skipped_metrics = trainer._consume_sync_metrics()
+    assert skipped_metrics["separate_async/sync_gate/synced"] == 0
+    assert skipped_metrics["separate_async/sync_gate/lag_if_skip"] == 2
+    assert trainer.rollout_weight_version == 7
+
+    trainer.on_validate_begin()
+
+    assert events == [("sync", 8), ("wait",)]
+    assert trainer.rollout_weight_version == 8
+    validation_metrics = trainer._consume_sync_metrics()
+    assert validation_metrics["separate_async/sync_gate/synced"] == 1
+    assert validation_metrics["separate_async/sync_gate/syncs_total"] == 1
+    assert validation_metrics["separate_async/sync_gate/forced_syncs_total"] == 1
+    assert validation_metrics["separate_async/sync_gate/skip_streak"] == 0
+
+
+@pytest.mark.parametrize(
+    "incompatible", ["sync_compatible", "hybrid", "direct", "skip_old", "cached_old", "bypass", "no_log_probs"]
+)
+def test_kl_gate_validates_training_path(monkeypatch, incompatible):
+    config = _separate_async_config()
+    async_config = config.trainer.v1.separate_async
+    async_config.sync_compatible = incompatible == "sync_compatible"
+    async_config.hybrid_rollout.enable_switch = incompatible == "hybrid"
+    async_config.sync_gate = {"mode": "kl_gate", "max_drift_kl": 0.3}
+    config.actor_rollout_ref.rollout.calculate_log_probs = incompatible != "no_log_probs"
+    config.algorithm = {"rollout_correction": {"bypass_mode": incompatible == "bypass"}}
+    config.omni_skip = {"old_log_prob": {"enable": incompatible == "cached_old"}}
+
+    def base_init(self, config):
+        self.config = config
+        self._is_direct_preference = incompatible == "direct"
+        self.skip_old_log_prob = incompatible == "skip_old"
+
+    monkeypatch.setattr(PolicyGradientDiffusionTrainerV1, "__init__", base_init)
+    with pytest.raises(ValueError, match="sync_gate"):
+        PolicyGradientDiffusionTrainerV1SeparateAsync(config)
+
+
+@pytest.mark.parametrize(("use_v1", "trainer_mode"), [(False, "separate_async"), (True, "sync")])
+def test_sync_gate_requires_diffusion_v1_separate_async(use_v1, trainer_mode):
+    config = _separate_async_config()
+    config.trainer.use_v1 = use_v1
+    config.trainer.v1.trainer_mode = trainer_mode
+    config.trainer.v1.separate_async.sync_gate = {"mode": "fixed_interval", "fixed_interval": 2}
+
+    with pytest.raises(ValueError, match="V1 separate_async"):
+        validate_config(config)
+
+
+def test_rollout_drift_excludes_padding_unknown_and_nonfinite_rows():
+    data = DataProto.from_dict(
+        tensors={
+            "old_log_probs": torch.tensor([[0, 0], [100, -100], [2, 2], [2, 2], [float("nan"), 0]]),
+            "rollout_log_probs": torch.zeros(5, 2),
+        },
+        non_tensors={"_balance_is_pad": np.array([False, False, True, False, False])},
+    )
+    versions = np.array([5, 4, 4, None, 4], dtype=object)
+    results = _rollout_drift_observations(data, versions, actor_version=5)
+    assert results[0] == (0, 0.0, 0.0)
+    assert len(results) == 2
+    expected_k3 = torch.expm1(torch.tensor([20.0, -20.0])).sum().item()
+    assert results[1] == pytest.approx((1, expected_k3, 0.0))
+
+
+def test_kl_gate_rejects_floor_min_samples_above_first_cycle_rows(monkeypatch):
+    config = _separate_async_config()
+    async_config = config.trainer.v1.separate_async
+    async_config.sync_compatible = False
+    async_config.hybrid_rollout.enable_switch = False
+    async_config.sync_gate = {"mode": "kl_gate", "max_drift_kl": 0.3, "kl_floor_min_samples": 16}
+    config.actor_rollout_ref.rollout.calculate_log_probs = True
+    config.actor_rollout_ref.rollout.n = 1
+    config.algorithm = {"rollout_correction": {"bypass_mode": False}}
+
+    def base_init(self, config):
+        self.config = config
+        self._is_direct_preference = False
+        self.skip_old_log_prob = False
+
+    monkeypatch.setattr(PolicyGradientDiffusionTrainerV1, "__init__", base_init)
+    with pytest.raises(ValueError, match="kl_floor_min_samples"):
+        PolicyGradientDiffusionTrainerV1SeparateAsync(config)
+
+
+def test_rollout_drift_accepts_numpy_integer_versions():
+    data = DataProto.from_dict(
+        tensors={"old_log_probs": torch.zeros(2, 2), "rollout_log_probs": torch.zeros(2, 2)},
+        non_tensors={"_balance_is_pad": np.array([False, False])},
+    )
+    versions = np.array([np.int64(5), np.int64(4)], dtype=object)
+
+    results = _rollout_drift_observations(data, versions, actor_version=5)
+
+    assert [lag for lag, _, _ in results] == [0, 1]
+    assert all(type(lag) is int for lag, _, _ in results)
+
+
+def test_drift_model_observes_once_per_cycle_and_logs_lag_buckets():
+    trainer = object.__new__(PolicyGradientDiffusionTrainerV1SeparateAsync)
+    trainer.config = OmegaConf.create({"data": {"train_batch_size": 2}})
+    trainer.parameter_sync_step = 2
+    trainer.sync_compatible = False
+    trainer.global_steps = 8
+    trainer.prepare_step = lambda: {}
+    trainer._drift_model = DriftModel(ema_decay=0.5, lag_exponent=1.0)
+    trainer._drift_lag_cap = 5
+    trainer._drift_observations = [(0, 99.0, 0.0)]
+
+    def step_once(metrics, timing_raw, sample_batch_size):
+        local_step = trainer.local_trigger_step
+        if local_step == 0:
+            observations = [(0, 0.125, -0.1), (6, 0.875, 0.0)]
+        else:
+            observations = [(1, 0.625, 0.1)]
+        trainer._drift_observations.extend(observations)
+        return KVBatchMeta(
+            partition_id="train",
+            keys=[f"{local_step}_{index}_0" for index in range(len(observations))],
+            tags=[{"max_weight_version": 7 - lag} for lag, _, _ in observations],
+        )
+
+    trainer._step_once = step_once
+    metrics = {}
+    PolicyGradientDiffusionTrainerV1.step(trainer, metrics, {})
+
+    assert trainer._drift_model.kl_floor == pytest.approx(0.125)
+    assert trainer._drift_model.update_count == 1
+    assert trainer._drift_model.drift_coef == pytest.approx(0.3125)
+    assert metrics["training/off_policy/weight_lag/mean"] == pytest.approx(7 / 3)
+    assert metrics["training/off_policy/drift_by_lag/lag_5"] == pytest.approx(0.875)
+    assert metrics["training/off_policy/drift_kl/mean"] == pytest.approx(1.625 / 3)
 
 
 @pytest.mark.parametrize(

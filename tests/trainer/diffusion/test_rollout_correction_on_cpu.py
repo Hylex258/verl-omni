@@ -229,6 +229,35 @@ class TestDecoupledRC:
             "Extreme drift samples should be rejected (weight=0)"
         )
 
+    def test_effective_weight_metrics_include_rs_mask(self, monkeypatch):
+        is_weights = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        rs_mask = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+
+        def compute_correction(**kwargs):
+            return DataProto.from_dict(tensors={"rollout_is_weights": is_weights}), rs_mask, {}
+
+        monkeypatch.setattr(
+            rollout_correction,
+            "compute_rollout_correction_and_rejection_mask",
+            compute_correction,
+        )
+        batch = DataProto.from_dict(
+            tensors={
+                "old_log_probs": torch.zeros(2, 2),
+                "rollout_log_probs": torch.zeros(2, 2),
+            }
+        )
+
+        result_batch, metrics = rollout_correction.apply_rollout_correction_to_diffusion_batch(
+            batch,
+            _make_rc_dict(rollout_is="token", rollout_rs="seq_mean_k1", rollout_rs_threshold="0.5_2.0"),
+        )
+
+        assert result_batch.batch["rollout_is_weights"].tolist() == [[1.0, 0.0], [3.0, 0.0]]
+        assert metrics["rollout_corr/ess"] == pytest.approx(0.4)
+        assert metrics["rollout_corr/is_weight_mean"] == pytest.approx(1.0)
+        assert metrics["rollout_corr/is_weight_max"] == pytest.approx(3.0)
+
     def test_missing_keys_raises(self):
         """Missing rollout_log_probs or old_log_probs should raise."""
         batch = DataProto.from_dict(tensors={"old_log_probs": torch.randn(4, 2)})
@@ -399,6 +428,7 @@ class TestConsistencyMetrics:
                 "old_log_probs": torch.tensor([[1.0, 2.0]]),
                 "rollout_log_probs": torch.tensor([[1.5, 2.0]]),
                 "all_timesteps": torch.tensor([[800.0, 700.0]]),
+                "rollout_is_weights": torch.tensor([[2.0, 0.0]]),
             }
         )
 
@@ -406,6 +436,9 @@ class TestConsistencyMetrics:
 
         assert metrics["rollout_corr/logprob_abs_diff_mean"] == pytest.approx(0.25)
         assert metrics["rollout_corr/logprob_abs_diff/ts_800"] == pytest.approx(0.5)
+        assert metrics["rollout_corr/ess"] == pytest.approx(0.5)
+        assert metrics["rollout_corr/is_weight_mean"] == pytest.approx(1.0)
+        assert metrics["rollout_corr/is_weight_max"] == pytest.approx(2.0)
 
     @pytest.mark.parametrize(
         ("bypass_mode", "include_rollout_log_probs"),

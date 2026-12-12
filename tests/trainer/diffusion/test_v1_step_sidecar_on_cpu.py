@@ -28,6 +28,7 @@ from verl.utils import tensordict_utils as tu
 
 from verl_omni.trainer.diffusion.v1 import tq_utils
 from verl_omni.trainer.diffusion.v1 import trainer_base as trainer_base_module
+from verl_omni.trainer.diffusion.v1.kl_budget import DriftModel
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
 from verl_omni.workers.config.diffusion.model import DIFFUSION_TQ_KEYS
 
@@ -509,6 +510,29 @@ def test_standalone_rollout_dump_falls_back_to_queue_scores(queue):
 
     assert trainer._dump_generations.call_args.kwargs["scores"] == [13.0, 28.0]
     assert trainer._dump_generations.call_args.kwargs["reward_extra_infos_dict"]["uid"] == meta.keys
+
+
+def test_drift_pairs_weight_versions_with_canonical_transfer_queue_rows(queue):
+    trainer = _trainer()
+    trainer.global_steps = 5
+    trainer._drift_model = DriftModel(ema_decay=0.5, lag_exponent=1.0)
+    trainer._drift_observations = []
+    keys = ["aaa_0_0", "zzz_0_0"]
+    meta = _seed_rollouts(queue, keys, [20, 10], prompt_indices=[1, 0])
+    meta.tags[0]["max_weight_version"] = 2
+    meta.tags[1]["max_weight_version"] = 4
+    queue.put(
+        keys=keys,
+        partition_id="train",
+        fields=tu.get_tensordict({"rollout_log_probs": torch.tensor([[0.0, 0.0], [-1.0, -1.0]])}),
+    )
+
+    trainer._train_sampled_batch({}, {}, meta)
+
+    fresh, stale = trainer._drift_observations
+    assert fresh == (0, 0.0, 0.0)
+    assert stale[0] == 2
+    assert stale[1] > 0
 
 
 def test_sidecar_record_metrics_and_dump_preserve_canonical_order_over_random_uid(queue):

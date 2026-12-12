@@ -249,6 +249,29 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
         metadata["max_global_steps"] = max_step
         return metadata
 
+    @staticmethod
+    def _rollout_tags(extra: dict[str, Any], prompt_step: int | None) -> dict[str, Any]:
+        # Whole-sample retries may finish on a newer model than the prompt submission.
+        weight_version = extra.get("global_steps")
+        min_weight_version = extra.get("min_global_steps")
+        max_weight_version = extra.get("max_global_steps")
+        sample_step = weight_version if weight_version is not None else prompt_step
+        tags = {
+            "global_steps": sample_step,
+            "min_global_steps": min_weight_version if min_weight_version is not None else sample_step,
+            "max_global_steps": max_weight_version if max_weight_version is not None else sample_step,
+        }
+        for name in ("rollout_retries", "rollout_retry_wait_s"):
+            if name in extra:
+                tags[name] = extra[name]
+        # KL drift requires a version reported by the server.
+        if min_weight_version is None or max_weight_version is None:
+            min_weight_version = max_weight_version = weight_version
+        if max_weight_version is not None:
+            tags["min_weight_version"] = min_weight_version
+            tags["max_weight_version"] = max_weight_version
+        return tags
+
     async def _write_trajectories_to_tq(
         self,
         outputs: list[tuple[int, _InternalDiffusionAgentLoopOutput]],
@@ -261,7 +284,6 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
     ) -> int:
         """Write a prompt's finished sessions and return their oldest model version."""
         partition_id = "val" if validate else "train"
-        # Track the rollout model version this trajectory was generated against.
         step = trajectory["step"] if trajectory else global_steps
 
         # Sessions of one group usually produce identical field sets; per-session
@@ -284,11 +306,6 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 field["rm_scores"] = torch.tensor([internal.reward_score], dtype=torch.float32)
 
             extra = internal.extra_fields
-            # Whole-sample retries may finish on a newer model than the prompt
-            # submission. Each row carries the version of its actual sample.
-            sample_step = extra.get("global_steps", step)
-            min_step = extra.get("min_global_steps", sample_step)
-            max_step = extra.get("max_global_steps", sample_step)
             for extra_key, value in extra.items():
                 if isinstance(value, torch.Tensor):
                     field[extra_key] = value.squeeze(0) if value.dim() >= 1 and value.shape[0] == 1 else value
@@ -300,7 +317,10 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 if non_tensor_key in kwargs:
                     field[non_tensor_key] = kwargs[non_tensor_key]
 
-            field["extra_fields"] = self._trajectory_metadata(extra, min_step, max_step)
+            rollout_tags = self._rollout_tags(extra, step)
+            field["extra_fields"] = self._trajectory_metadata(
+                extra, rollout_tags["min_global_steps"], rollout_tags["max_global_steps"]
+            )
 
             prompt_len = int(internal.prompt_ids.shape[-1])
             tag = {
@@ -309,13 +329,8 @@ class DiffusionAgentLoopWorkerTQ(DiffusionAgentLoopWorker):
                 "response_len": 1,
                 "response_shape": tuple(int(dim) for dim in field["responses"].shape),
                 "seq_len": prompt_len + 1,
-                "global_steps": sample_step,
-                "min_global_steps": min_step,
-                "max_global_steps": max_step,
+                **rollout_tags,
             }
-            for name in ("rollout_retries", "rollout_retry_wait_s"):
-                if name in extra:
-                    tag[name] = extra[name]
             # Identity of the prompt group for the trainer's v0 prompt-major
             # row reordering: position inside its generation batch plus the
             # per-run generation-batch number. ``index`` alone repeats across

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from hydra import compose, initialize_config_dir
+from transfer_queue import KVBatchMeta
 from verl import DataProto
 from verl.utils import tensordict_utils as tu
 
@@ -320,7 +321,7 @@ def make_separate_async_trainer(monkeypatch, calls: list, overrides=()):
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=None)
     trainer.global_steps = 1
 
-    data = DataProto.from_tensordict(tu.get_tensordict({"all_timesteps": torch.zeros(2, 4)}))
+    data = DataProto.from_dict(tensors={"all_timesteps": torch.zeros(2, 4), "rollout_log_probs": torch.zeros(2, 4)})
     reward = DataProto.from_tensordict(tu.get_tensordict({"rm_scores": torch.ones(2, 1)}))
     old_log_prob = DataProto.from_tensordict(tu.get_tensordict({"old_log_probs": torch.zeros(2, 4)}))
     monkeypatch.setattr(
@@ -346,8 +347,13 @@ def make_separate_async_trainer(monkeypatch, calls: list, overrides=()):
 
 
 def train_one_batch(trainer):
+    batch_meta = KVBatchMeta(
+        partition_id="train",
+        keys=["prompt_0_0", "prompt_1_0"],
+        tags=[{"gen_batch_seq": 0, "prompt_index": 0, "max_weight_version": 0} for _ in range(2)],
+    )
     with pytest.raises(_Stop):
-        trainer._train_sampled_batch({}, {}, object())
+        trainer._train_sampled_batch({}, {}, batch_meta)
 
 
 def test_separate_async_colocate_reward_leaves_replicas_asleep(monkeypatch):

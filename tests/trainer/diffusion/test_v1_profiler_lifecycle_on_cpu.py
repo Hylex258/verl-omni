@@ -21,6 +21,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from verl_omni.trainer.diffusion.v1 import trainer_base, trainer_colocate_async, trainer_separate_async, trainer_sync
+from verl_omni.trainer.diffusion.v1.sync_gate import SyncGate
 from verl_omni.trainer.diffusion.v1.trainer_colocate_async import PolicyGradientDiffusionTrainerV1ColocateAsync
 from verl_omni.trainer.diffusion.v1.trainer_separate_async import PolicyGradientDiffusionTrainerV1SeparateAsync
 from verl_omni.trainer.diffusion.v1.trainer_sync import PolicyGradientDiffusionTrainerV1Sync
@@ -63,6 +64,11 @@ def make_trainer(monkeypatch, *, mode="sync", continuous=False, fail_at=None, re
     trainer.total_training_steps = 4
     trainer.hybrid_rollout_config = SimpleNamespace(enable_switch=False)
     trainer.profile_stop_calls = []
+    if mode == "separate_async":
+        trainer._sync_gate = SyncGate()
+        trainer.rollout_weight_version = resumed_step
+        trainer._syncs_total = 0
+        trainer._forced_syncs_total = 0
 
     def backend(role):
         def stop_profile(**kwargs):

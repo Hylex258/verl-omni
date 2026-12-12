@@ -359,6 +359,12 @@ def _validate_diffusion_colocate_async(config: Any) -> None:
 
 def validate_config(config: Any) -> None:
     """Validate configuration values that otherwise trigger silent fallbacks."""
+    sync_gate_mode = _select(config, "trainer.v1.separate_async.sync_gate.mode", "always")
+    if sync_gate_mode != "always" and (
+        not _select(config, "trainer.use_v1", False) or _select(config, "trainer.v1.trainer_mode") != "separate_async"
+    ):
+        raise ValueError("A non-always sync_gate requires the diffusion V1 separate_async trainer.")
+
     if _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
         sp_size = _select(config, "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size", 1)
         if sp_size != 1:

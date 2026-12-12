@@ -305,11 +305,40 @@ trainer:
       # Number of warmup batches to add before the training loop starts.
       num_warmup_batches: 1
 
-      # Frequency of parameter synchronization between trainer and rollout.
+      # Number of local actor updates per rollout weight-sync decision.
       parameter_sync_step: 4
 
       # Pause standalone rollout during actor update, resume after weight sync.
       sync_compatible: false
+
+      # Schedule for publishing actor weights to the standalone rollout.
+      # With ReplayBuffer drop enabled, sync before all new samples would exceed its version limit.
+      sync_gate:
+
+        # Rollout weight-sync policy: always, fixed_interval, kl_gate.
+        mode: always
+
+        # Synchronize every N cycles in fixed_interval mode.
+        fixed_interval: 1
+
+        # Required in kl_gate mode. Budget on predicted k3 KL above the numerical noise floor,
+        # summed over the SDE window.
+        max_drift_kl: null
+
+        # Maximum consecutive skipped syncs in kl_gate mode.
+        max_skip: 3
+
+        # Cycles with lag-conditioned observations required before KL gating can skip.
+        warmup_cycles: 5
+
+        # Exponent p in the lag model excess_kl = c * lag^p.
+        drift_lag_exponent: 1.0
+
+        # EMA decay for the drift coefficient c.
+        drift_ema_decay: 0.95
+
+        # Lag-zero trajectories accumulated before the numerical noise floor is frozen.
+        kl_floor_min_samples: 16
 
       # Lend idle hybrid trainer GPUs to rollout. Requires sync_compatible=false.
       hybrid_rollout:
@@ -341,12 +370,21 @@ trainer:
     # Replay buffer sampling strategy.
     sampler:
 
-      # Maximum number of model versions a trajectory can span.
+      # Maximum number of model versions a trajectory can span when max_kl_budget is null.
       max_off_policy_threshold: 8
 
       # How to handle trajectories that exceed the maximum number of model versions.
       # drop: drop the trajectory; wait: dropless, wait for trajectories that reach the threshold.
       max_off_policy_strategy: drop
+
+      # Independent KL budget for prompt age in separate_async drop mode. Null uses the fixed version limit.
+      max_kl_budget: null
+
+      # EMA decay for the per-cycle PPO KL proxy (mean local PPO KL times parameter_sync_step).
+      kl_ema_decay: 0.95
+
+      # Initial estimate in the same units as the per-cycle PPO KL proxy.
+      initial_kl_per_step: 0.01
 
       # In sync mode, drop a prompt group when any rollout session fails and submit exact replacement prompts.
       drop_incomplete_groups: false

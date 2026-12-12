@@ -60,6 +60,8 @@ from verl.trainer.ppo.utils import Role
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 
+from verl_omni.trainer.diffusion.v1.kl_budget import DriftModel
+from verl_omni.trainer.diffusion.v1.sync_gate import SyncDecision, SyncGate
 from verl_omni.trainer.diffusion.v1.trainer_base import (
     PolicyGradientDiffusionTrainerV1,
     register_diffusion_trainer,
@@ -133,12 +135,53 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             "please use nccl/nixl/mooncake/... backend for separate async training"
         )
         separate_async_config = config.trainer.v1.separate_async
+        gate_config = separate_async_config.get("sync_gate", {})
+        self._sync_gate = SyncGate(
+            mode=gate_config.get("mode", "always"),
+            fixed_interval=gate_config.get("fixed_interval", 1),
+            max_drift_kl=gate_config.get("max_drift_kl"),
+            max_skip=gate_config.get("max_skip", 3),
+            warmup_cycles=gate_config.get("warmup_cycles", 5),
+        )
+        if self._sync_gate.mode != "always" and (
+            separate_async_config.get("sync_compatible", False)
+            or separate_async_config.hybrid_rollout.get("enable_switch", False)
+        ):
+            raise ValueError("sync_gate requires sync_compatible=false and hybrid_rollout.enable_switch=false")
         assert (
             not separate_async_config.get("sync_compatible", False)
             or separate_async_config.get("num_warmup_batches", 0) == 0
         ), "sync_compatible=True requires num_warmup_batches=0"
 
         super().__init__(config)
+        if self._sync_gate.mode == "kl_gate" and (
+            self._is_direct_preference
+            or self.skip_old_log_prob
+            or OmegaConf.select(config, "omni_skip.old_log_prob.enable", default=False)
+            or OmegaConf.select(config, "algorithm.rollout_correction.bypass_mode", default=False)
+            or not config.actor_rollout_ref.rollout.get("calculate_log_probs", False)
+        ):
+            raise ValueError(
+                "sync_gate.mode=kl_gate requires policy-gradient training with old log-prob recomputation "
+                "and actor_rollout_ref.rollout.calculate_log_probs=true"
+            )
+        self._drift_model = DriftModel(
+            ema_decay=gate_config.get("drift_ema_decay", 0.95),
+            lag_exponent=gate_config.get("drift_lag_exponent", 1.0),
+            floor_min_samples=gate_config.get("kl_floor_min_samples", 16),
+        )
+        if self._sync_gate.mode == "kl_gate":
+            first_cycle_rows = config.data.train_batch_size * config.actor_rollout_ref.rollout.get("n", 1)
+            if self._drift_model.floor_min_samples > first_cycle_rows:
+                raise ValueError(
+                    f"sync_gate.kl_floor_min_samples={self._drift_model.floor_min_samples} exceeds the "
+                    f"{first_cycle_rows} lag-zero trajectories of the first cycle "
+                    "(data.train_batch_size * actor_rollout_ref.rollout.n), so the noise floor could never be set"
+                )
+        self._drift_lag_cap = self._sync_gate.max_skip + 2
+        self.rollout_weight_version = 0
+        self._syncs_total = 0
+        self._forced_syncs_total = 0
         self.hybrid_rollout_config: HybridRolloutSwitchConfig = omega_conf_to_dataclass(
             self.config.trainer.v1.separate_async.hybrid_rollout
         )
@@ -310,7 +353,7 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
 
     def on_init_end(self):
         # Push actor weights into both standalone and colocated rollout replicas.
-        self.standalone_checkpoint_manager.update_weights(self.global_steps)
+        self._sync_standalone_weights("initial")
         self.checkpoint_manager.update_weights(self.global_steps)
 
     def _rollout_server_managers(self) -> list:
@@ -353,6 +396,9 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
         if self.current_mode == HybridEngineMode.TRAINER:
             logger.info("Switching hybrid engine to rollout mode for validation")
             self.switch_to_rollout()
+        if self.rollout_weight_version < self.global_steps:
+            with marked_timer("update_weights", self.timing_raw, color="red"):
+                self._apply_sync_decision(self._decide_sync(force=True))
         self.standalone_checkpoint_manager.wait_for_weight_update()
         if self.sync_compatible and self._standalone_paused:
             # Validation uses the standalone rollout via get_llm_client(), so
@@ -449,20 +495,78 @@ class PolicyGradientDiffusionTrainerV1SeparateAsync(PolicyGradientDiffusionTrain
             self._to_trainer_costs
         )
 
+    def _sync_standalone_weights(self, reason: str) -> dict:
+        metrics = self.standalone_checkpoint_manager.update_weights(self.global_steps)
+        # Publish-style backends can commit after returning. The rollout server
+        # stamps the version it actually used on each trajectory.
+        self.rollout_weight_version = self.global_steps
+        if reason == "forced_validate":
+            self._forced_syncs_total += 1
+        elif reason != "initial":
+            self._syncs_total += 1
+        logger.info("Standalone rollout sync step=%s reason=%s", self.global_steps, reason)
+        return dict(metrics or {})
+
+    def _decide_sync(self, *, force: bool = False) -> SyncDecision:
+        model = self._drift_model
+        lag = self._sync_gate.lag_if_skip(self.global_steps, self.rollout_weight_version)
+        max_replay_version_span = None
+        if self._sync_gate.mode != "always" and self.replay_buffer.max_off_policy_strategy == "drop":
+            # Finished prompt age tracks the sampling version. Skipping past
+            # the limit would make every new rollout ineligible next cycle.
+            max_replay_version_span = self.replay_buffer.max_off_policy_threshold
+        return self._sync_gate.decide(
+            global_steps=self.global_steps,
+            rollout_weight_version=self.rollout_weight_version,
+            drift_updates=model.update_count if model is not None else 0,
+            predicted_drift=model.predict_excess(lag) if model is not None else None,
+            force=force,
+            max_replay_version_span=max_replay_version_span,
+        )
+
+    def _apply_sync_decision(self, decision: SyncDecision) -> None:
+        if decision.sync:
+            self._pending_sync_metrics = self._sync_standalone_weights(decision.reason)
+        else:
+            logger.info("Standalone rollout sync skipped step=%s reason=%s", self.global_steps, decision.reason)
+            self._pending_sync_metrics = {}
+
+        prefix = "separate_async/sync_gate"
+        self._pending_sync_metrics.update(
+            {
+                f"{prefix}/synced": int(decision.sync),
+                f"{prefix}/rollout_weight_version": self.rollout_weight_version,
+                f"{prefix}/skip_streak": self._sync_gate.consecutive_skips,
+                f"{prefix}/lag_if_skip": decision.lag_if_skip,
+                f"{prefix}/syncs_total": self._syncs_total,
+                f"{prefix}/forced_syncs_total": self._forced_syncs_total,
+            }
+        )
+        if decision.predicted_drift is not None:
+            self._pending_sync_metrics[f"{prefix}/predicted_drift"] = decision.predicted_drift
+        model = self._drift_model
+        if model is not None:
+            if decision.predicted_drift is not None:
+                self._pending_sync_metrics[f"{prefix}/predicted_kl"] = model.predict(decision.lag_if_skip)
+            if model.drift_coef is not None:
+                self._pending_sync_metrics[f"{prefix}/drift_coef"] = model.drift_coef
+            if model.kl_floor is not None:
+                self._pending_sync_metrics[f"{prefix}/kl_floor"] = model.kl_floor
+
     def on_step_end(self):
         if self.curr_step_profile:
             self._stop_rollout_profiling()
 
         config = self.hybrid_rollout_config
-        with marked_timer("update_weights", self.timing_raw, color="red"):
-            self._pending_sync_metrics = dict(
-                self.standalone_checkpoint_manager.update_weights(self.global_steps) or {}
-            )
-            if self.sync_compatible and self._standalone_paused:
-                # Sync-compatible mode: resume standalone generation after the
-                # actor update + weight sync so the next generate phase uses
-                # fresh weights, exactly like sync mode waking colocated replicas.
-                self._resume_standalone_generation()
+        decision = self._decide_sync()
+        if decision.sync:
+            with marked_timer("update_weights", self.timing_raw, color="red"):
+                self._apply_sync_decision(decision)
+                if self.sync_compatible and self._standalone_paused:
+                    self._resume_standalone_generation()
+        else:
+            self.timing_raw["update_weights"] = 0.0
+            self._apply_sync_decision(decision)
 
         if not config.enable_switch:
             return

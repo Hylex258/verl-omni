@@ -103,6 +103,7 @@ from verl_omni.trainer.diffusion.rollout_correction import (
 )
 from verl_omni.trainer.diffusion.teacher_manager import DiffusionTeacherManager
 from verl_omni.trainer.diffusion.training_watchdog import TrainingWatchdog
+from verl_omni.trainer.diffusion.v1.kl_budget import DriftModel, KLBudgetEstimator
 from verl_omni.trainer.diffusion.v1.tq_utils import (
     DiffusionStepSidecar,
     canonicalize_diffusion_tq_meta,
@@ -182,6 +183,37 @@ def _copy_media_to_cpu(value):
     return value
 
 
+def _rollout_drift_observations(
+    data: DataProto, weight_versions: np.ndarray, actor_version: int
+) -> list[tuple[int, float, float]]:
+    """Measure SDE-window k3 and mean k1 for real rows with known weight versions."""
+    old_log_probs = data.batch.get("old_log_probs")
+    rollout_log_probs = data.batch.get("rollout_log_probs")
+    if old_log_probs is None or rollout_log_probs is None:
+        return []
+    if old_log_probs.ndim != 2 or old_log_probs.shape != rollout_log_probs.shape or old_log_probs.shape[1] == 0:
+        return []
+
+    padded = data.non_tensor_batch.get("_balance_is_pad", np.zeros(len(data), dtype=bool))
+    rows = [
+        (row, actor_version - int(version))
+        for row, (version, is_padding) in enumerate(zip(weight_versions, padded, strict=True))
+        if not is_padding and version is not None and int(version) <= actor_version
+    ]
+    if not rows:
+        return []
+
+    indices, lags = zip(*rows, strict=True)
+    index = torch.as_tensor(indices, device=old_log_probs.device)
+    log_ratio = old_log_probs[index].float() - rollout_log_probs[index].float()
+    finite = log_ratio.isfinite().all(dim=-1)
+    log_ratio = log_ratio.clamp(-20.0, 20.0)
+    k3 = (torch.expm1(log_ratio) - log_ratio).sum(dim=-1).clamp_min(0)
+    k1 = -log_ratio.sum(dim=-1)
+    values = torch.stack((k3, k1)).masked_fill(~finite, float("nan")).T.tolist()
+    return [(lag, kl, signed_kl) for lag, (kl, signed_kl) in zip(lags, values, strict=True) if math.isfinite(kl)]
+
+
 class PolicyGradientDiffusionTrainerV1(ABC):
     """Base class for v1 policy-gradient diffusion trainers.
 
@@ -192,6 +224,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
     """
 
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
+    _kl_budget: KLBudgetEstimator | None = None
+    _drift_model: DriftModel | None = None
+    # Lags above this value share one drift_by_lag metric key.
+    _drift_lag_cap: int = 5
 
     def __init__(self, config):
         self.config = config
@@ -257,6 +293,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         self.global_steps = 0
         # Local update index within the parameter-sync cycle.
         self.local_trigger_step = 0
+        self._drift_observations: list[tuple[int, float, float]] = []
         self._nonfinite_grad_streak = 0
         self.timing_raw = {}
         self.curr_step_profile = False
@@ -286,10 +323,26 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         poll_interval = sampler_config.get("poll_interval", None)
         if poll_interval is None:
             poll_interval = 2.0 if self.trainer_mode == "separate_async" else 0.05
+        max_off_policy_threshold = sampler_config.max_off_policy_threshold
+        if (max_kl_budget := sampler_config.get("max_kl_budget")) is not None:
+            if self.trainer_mode != "separate_async" or sampler_config.max_off_policy_strategy != "drop":
+                raise ValueError("max_kl_budget requires separate_async with max_off_policy_strategy=drop")
+            if (
+                self._is_direct_preference
+                or self.skip_old_log_prob
+                or OmegaConf.select(self.config, "algorithm.rollout_correction.bypass_mode", default=False)
+            ):
+                raise ValueError("max_kl_budget requires policy-gradient training with old log-prob recomputation")
+            self._kl_budget = KLBudgetEstimator(
+                max_kl_budget,
+                sampler_config.get("kl_ema_decay", 0.95),
+                sampler_config.get("initial_kl_per_step", 0.01),
+            )
+            max_off_policy_threshold = self._kl_budget.max_version_span()
         return replay_buffer_cls(
             trainer_mode=self.trainer_mode,
             trainer_config=self.config.trainer.v1.get(self.trainer_mode, {}),
-            max_off_policy_threshold=sampler_config.max_off_policy_threshold,
+            max_off_policy_threshold=max_off_policy_threshold,
             max_off_policy_strategy=sampler_config.max_off_policy_strategy,
             sampler_kwargs=sampler_config.sampler_kwargs,
             refill_fn=self._add_prompts_to_generate,
@@ -574,6 +627,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                         self.on_validate_end()
                         if is_step_limit_reached:
                             last_val_metrics = val_metrics
+                    metrics.update(self._consume_sync_metrics())
                     metrics.update(val_metrics)
 
                 self._compute_metrics(batch, metrics, self.timing_raw, self.global_steps, current_epoch)
@@ -660,6 +714,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             f"parameter_sync_step ({self.parameter_sync_step})"
         )
         sample_batch_size = train_batch_size // self.parameter_sync_step
+        if self._drift_model is not None:
+            self._drift_observations.clear()
 
         prepare_metrics = self.prepare_step()
 
@@ -702,8 +758,57 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             combined_tags.extend(batch.tags)
             combined_partition_id = batch.partition_id
 
-        metrics.update(metrics_aggregator.get_aggregated_metrics())
+        cycle_metrics = metrics_aggregator.get_aggregated_metrics()
+        metrics.update(cycle_metrics)
+        if self._kl_budget is not None:
+            # The aggregator reports mean PPO KL over equal-sized local batches.
+            # Scale this proxy to the weight-sync cycle used by the replay buffer.
+            mean_ppo_kl = cycle_metrics.get("actor/ppo_kl")
+            cycle_kl = mean_ppo_kl * self.parameter_sync_step if mean_ppo_kl is not None else None
+            # Use one threshold throughout sampling for this cycle. The new
+            # threshold also applies to hybrid inventory checks for the next cycle.
+            observed = self._kl_budget.update(cycle_kl)
+            next_span = self._kl_budget.max_version_span()
+            self.replay_buffer.max_off_policy_threshold = next_span
+            metrics["training/off_policy/kl_per_step_ema"] = self._kl_budget.kl_per_step
+            metrics["training/off_policy/kl_ema_updated"] = int(observed)
+            if next_span is not None:
+                metrics["training/off_policy/next_max_prompt_age"] = next_span - 1
+        if self._drift_model is not None:
+            self._record_cycle_drift(metrics, combined_tags)
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
+
+    def _record_cycle_drift(self, metrics: dict, tags: list[dict]) -> None:
+        lags = [
+            self.global_steps - 1 - version
+            for tag in tags
+            if not tag.get("is_padding", False) and (version := tag.get("max_weight_version")) is not None
+        ]
+        prefix = "training/off_policy"
+        if lags:
+            metrics[f"{prefix}/weight_lag/mean"] = sum(lags) / len(lags)
+            metrics[f"{prefix}/weight_lag/max"] = max(lags)
+            metrics[f"{prefix}/weight_lag/min"] = min(lags)
+
+        if not self._drift_observations:
+            return
+        model = self._drift_model
+        model.calibrate_floor([kl for lag, kl, _ in self._drift_observations if lag == 0])
+        model.update([(lag, kl) for lag, kl, _ in self._drift_observations])
+
+        drift_by_lag = defaultdict(list)
+        for lag, kl, _ in self._drift_observations:
+            drift_by_lag[min(lag, self._drift_lag_cap)].append(kl)
+        for lag, values in drift_by_lag.items():
+            metrics[f"{prefix}/drift_by_lag/lag_{lag}"] = sum(values) / len(values)
+
+        count = len(self._drift_observations)
+        kl_values = [kl for _, kl, _ in self._drift_observations]
+        metrics[f"{prefix}/drift_kl/mean"] = sum(kl_values) / count
+        metrics[f"{prefix}/drift_kl/max"] = max(kl_values)
+        metrics[f"{prefix}/drift_k1/mean"] = sum(k1 for _, _, k1 in self._drift_observations) / count
+        if model.kl_floor is not None:
+            metrics[f"{prefix}/drift_kl_excess/mean"] = sum(max(0.0, kl - model.kl_floor) for kl in kl_values) / count
 
     def prepare_step(self) -> dict:
         """Submit this step's prompt batch before any mini-batch is sampled."""
@@ -795,7 +900,15 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if self._is_direct_preference:
             return self._train_direct_preference_batch(metrics, timing_raw, batch_meta, data)
 
+        if self._drift_model is not None:
+            # Keep version tags aligned with the TransferQueue read and batch balancing.
+            ordered_tags = [batch_meta.tags[i] for i in sort_diffusion_tq_meta_keys(batch_meta)]
+            data.non_tensor_batch["_drift_weight_version"] = np.array(
+                [None if tag.get("is_padding", False) else tag.get("max_weight_version") for tag in ordered_tags],
+                dtype=object,
+            )
         data = self._balance_batch(data, metrics=metrics)
+        weight_versions = data.non_tensor_batch.pop("_drift_weight_version", None)
 
         # Bypass mode: skip old_log_prob recompute (2 policies).
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
@@ -808,6 +921,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 metrics.update(old_log_prob.meta_info.pop("metrics", {}))
                 data = data.union(old_log_prob)
             assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
+
+        if weight_versions is not None and not bypass_recomputing_logprobs:
+            self._drift_observations.extend(
+                _rollout_drift_observations(data, weight_versions, actor_version=self.global_steps - 1)
+            )
 
         data = self._apply_rollout_correction(
             data,
@@ -2226,6 +2344,13 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
         local_mkdir_safe(local_global_step_folder)
         torch.save(self.train_dataloader.state_dict(), os.path.join(local_global_step_folder, "data.pt"))
+        if self._kl_budget is not None:
+            torch.save(
+                {"kl_per_cycle": self._kl_budget.kl_per_step},
+                os.path.join(local_global_step_folder, "kl_budget.pt"),
+            )
+        if self._drift_model is not None:
+            torch.save(self._drift_model.state_dict(), os.path.join(local_global_step_folder, "sync_gate.pt"))
 
         if self.trainer_mode != "sync" and _tq_supports_checkpoint():
             tq.save_checkpoint(
@@ -2272,6 +2397,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         else:
             logger.warning(f"No dataloader state at {dataloader_path}, starting from scratch")
 
+        self._load_staleness_state(global_step_folder)
+
         if self.trainer_mode != "sync":
             tq_checkpoint = os.path.join(global_step_folder, "transfer_queue")
             if not _tq_supports_checkpoint():
@@ -2284,6 +2411,35 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 tq.load_checkpoint(tq_checkpoint)
             else:
                 logger.warning(f"No TransferQueue state at {tq_checkpoint}; async queue state will start empty")
+
+    def _load_staleness_state(self, checkpoint_dir: str) -> None:
+        if self._kl_budget is not None:
+            kl_budget_path = os.path.join(checkpoint_dir, "kl_budget.pt")
+            if os.path.exists(kl_budget_path):
+                state = torch.load(kl_budget_path, weights_only=True)
+                kl_per_cycle = state.get("kl_per_cycle") if isinstance(state, dict) else state
+                if (
+                    isinstance(kl_per_cycle, bool)
+                    or not isinstance(kl_per_cycle, int | float)
+                    or not math.isfinite(kl_per_cycle)
+                    or kl_per_cycle <= 0
+                ):
+                    raise ValueError(f"Invalid KL EMA at {kl_budget_path}")
+                if isinstance(state, dict):
+                    self._kl_budget.kl_per_step = kl_per_cycle
+                    self.replay_buffer.max_off_policy_threshold = self._kl_budget.max_version_span()
+                else:
+                    # Legacy scalar state mixed a cycle-scale seed with mini-batch observations.
+                    logger.warning("Legacy KL EMA at %s has mixed units. Using initial_kl_per_step.", kl_budget_path)
+
+        if self._drift_model is not None:
+            sync_gate_path = os.path.join(checkpoint_dir, "sync_gate.pt")
+            if os.path.exists(sync_gate_path):
+                self._drift_model.load_state_dict(torch.load(sync_gate_path, weights_only=True))
+            else:
+                logger.warning(
+                    "No rollout drift state at %s. Calibrating from the next lag-zero batch.", sync_gate_path
+                )
 
     def _reissue_inflight_prompts(self, partition_id: str = "train") -> int:
         """Restart checkpointed pending and running prompt groups."""

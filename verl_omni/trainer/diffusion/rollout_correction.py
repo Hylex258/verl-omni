@@ -56,6 +56,18 @@ def rollout_correction_enabled(rollout_corr_config) -> bool:
     return bool(rollout_is) or bool(rollout_rs)
 
 
+def _compute_effective_weight_metrics(weights: torch.Tensor) -> dict[str, float]:
+    """Return normalized ESS and summary statistics for applied correction weights."""
+    weights = weights.detach().float()
+    squared_sum = weights.square().sum()
+    ess = weights.sum().square() / (weights.numel() * squared_sum + 1e-8)
+    return {
+        "rollout_corr/ess": ess.item(),
+        "rollout_corr/is_weight_mean": weights.mean().item(),
+        "rollout_corr/is_weight_max": weights.max().item(),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Bypass mode
 # ---------------------------------------------------------------------------
@@ -157,7 +169,9 @@ def apply_rollout_correction_to_diffusion_batch(
         rs_keep_mask = modified_mask  # 1 = keep, 0 = reject
         effective_weights = rs_keep_mask if effective_weights is None else effective_weights * rs_keep_mask
     if effective_weights is not None:
-        batch.batch["rollout_is_weights"] = effective_weights.to(dtype=old_log_prob.dtype)
+        effective_weights = effective_weights.to(dtype=old_log_prob.dtype)
+        batch.batch["rollout_is_weights"] = effective_weights
+        metrics.update(_compute_effective_weight_metrics(effective_weights))
 
     return batch, metrics
 
@@ -229,8 +243,11 @@ def compute_rollout_corr_metrics_from_batch(
     if "old_log_probs" not in batch.batch or "rollout_log_probs" not in batch.batch:
         return {}
 
-    return compute_rollout_corr_metrics_from_logprobs(
+    metrics = compute_rollout_corr_metrics_from_logprobs(
         batch.batch["old_log_probs"],
         batch.batch["rollout_log_probs"],
         timesteps=batch.batch.get("all_timesteps", None),
     )
+    if "rollout_is_weights" in batch.batch:
+        metrics.update(_compute_effective_weight_metrics(batch.batch["rollout_is_weights"]))
+    return metrics
